@@ -1,0 +1,904 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following Cloud Firestore collections
+    // and document structures for the Food Spot multi-vendor ordering platform.
+    // Privileged backend workflows (orders, payments, schedules, notifications,
+    // audit logs, and verified WhatsApp session tokens) are executed by the
+    // Spring Boot backend using the Firebase Admin SDK (which bypasses rules).
+    //
+    // 1. Collection: users/{userId}
+    //    Document ID: Firebase Auth UID (matches data.uid)
+    //    Fields:
+    //      - uid: string (required, immutable, == userId)
+    //      - fullName: string (required, 1..100 chars)
+    //      - email: string (required, immutable on client update, valid email, <= 254 chars)
+    //      - phone: string (required, 7..20 chars, valid phone pattern)
+    //      - role: string (required, immutable on client update, in ['CUSTOMER', 'OWNER', 'KITCHEN_STAFF', 'ADMIN'])
+    //      - active: bool (required; must be true on self-create)
+    //      - assignedRestaurantId: string|null (optional, <= 100 chars; Admin-managed for KITCHEN_STAFF)
+    //      - createdAt: timestamp (required, immutable)
+    //      - updatedAt: timestamp (required, recent on client writes)
+    //
+    // 2. Collection: vendors/{vendorId}
+    //    Document ID: Vendor ID (matches data.vendorId)
+    //    Fields:
+    //      - vendorId: string (required, immutable, == vendorId, 1..100 chars)
+    //      - ownerUid: string (required, immutable, 1..128 chars)
+    //      - businessName: string (required, 2..120 chars)
+    //      - phone: string (required, 7..20 chars, valid phone pattern)
+    //      - upiId: string|null (optional, <= 100 chars, empty or valid VPA handle)
+    //      - maskedBankAccount: string|null (optional, <= 32 chars, masked digits only)
+    //      - ifscCode: string|null (optional, 11-char IFSC format if non-empty)
+    //      - status: string (required, in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED']; owner creates PENDING)
+    //      - rejectionReason: string|null (optional, <= 500 chars; Admin-only; required on REJECTED)
+    //      - createdAt: timestamp (required, immutable)
+    //      - updatedAt: timestamp (required, recent on client writes)
+    //    Forbidden fields: upiPin, cvv, password, pin, bankPassword, cardNumber
+    //
+    // 3. Collection: restaurants/{restaurantId}
+    //    Document ID: Restaurant ID (matches data.restaurantId)
+    //    Fields:
+    //      - restaurantId: string (required, immutable, == restaurantId, 1..100 chars)
+    //      - vendorId: string (required, immutable, 1..100 chars, must belong to ownerUid)
+    //      - ownerUid: string (required, immutable, 1..128 chars)
+    //      - name: string (required, 2..120 chars)
+    //      - address: string (required, 5..300 chars)
+    //      - phone: string (required, 7..20 chars, valid phone pattern)
+    //      - description: string|null (optional, <= 1000 chars)
+    //      - operatingHours: string|null (optional, <= 100 chars)
+    //      - logoUrl: string|null (optional, http/https URL <= 500 chars)
+    //      - status: string (required, in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED']; owner creates PENDING)
+    //      - generalQrCode: string|null (optional, <= 300 chars)
+    //      - universalTableQrCode: string|null (optional, <= 300 chars)
+    //      - tables: list<string> (required, <= 50 items, non-empty strings, total <= 500 chars)
+    //      - vendorType: string|null (optional, <= 80 chars)
+    //      - cuisines: string|null (optional, <= 200 chars)
+    //      - rejectionReason: string|null (optional, <= 500 chars; Admin-only)
+    //      - createdAt: timestamp (optional, immutable if present)
+    //      - updatedAt: timestamp (optional, recent if present)
+    //
+    //    Subcollection: restaurants/{restaurantId}/menuItems/{itemId}
+    //    Document ID: Menu item ID
+    //    Fields:
+    //      - itemId: string (optional, == itemId)
+    //      - restaurantId: string (required, immutable, == parent restaurantId)
+    //      - vendorId: string (optional, immutable, 1..100 chars)
+    //      - category: string (required, 1..60 chars)
+    //      - name: string (required, 1..120 chars)
+    //      - description: string|null (optional, <= 500 chars)
+    //      - priceInr: number (required, > 0 and <= 100000)
+    //      - prepMinutes: int (required, >= 1 and <= 480)
+    //      - veg: bool (required)
+    //      - available: bool (required)
+    //      - todaySpecial: bool (optional)
+    //      - imageUrl: string|null (optional, http/https URL <= 500 chars)
+    //      - mediaLabel: string|null (optional, <= 80 chars)
+    //      - createdAt: timestamp (optional, immutable if present)
+    //      - updatedAt: timestamp (optional, recent if present)
+    //
+    // 4. Collection: orders/{orderId}
+    //    Document ID: Order ID (matches data.orderId)
+    //    Writes: Created/deleted exclusively by Spring Boot Admin SDK; owning customer may
+    //            update ONLY ['tableNumber', 'serviceType', 'updatedAt'] once when prepaid
+    //            and tableNumber was previously null.
+    //    Fields:
+    //      - orderId, orderNumber, restaurantId, vendorId, vendorOwnerUid, customerUid (required strings)
+    //      - mode: string (EN_ROUTE_PREORDER | TABLE_QR_DINE_IN | WHATSAPP_BOT | IN_APP_CHATBOT)
+    //      - serviceType: string (PICKUP | TABLE_SERVICE)
+    //      - tableNumber: string|null (optional, 1..20 chars)
+    //      - servingTime: timestamp|string|null (optional)
+    //      - paymentStatus: string (INITIATED | VERIFIED_DEMO | PAID | REFUNDED | UNPAID_PAY_ON_ARRIVAL | FAILED)
+    //      - orderStatus: string (PENDING_PAYMENT | PLACED | SCHEDULED | PREPARING | READY | SERVED | CANCELLED)
+    //      - subtotalInr, taxInr, totalInr: number (required, >= 0 and <= 1000000)
+    //      - customerName, prepStartTime, kitchenNote, transactionRef, lines (optional backend-synced metadata)
+    //      - createdAt: timestamp (required, immutable)
+    //      - updatedAt: timestamp (required)
+    //
+    // 5. Collection: payments/{paymentId}
+    //    Read: Owning customer, vendor owner, or Admin.
+    //    Write: Denied from clients (Spring Boot Admin SDK only).
+    //
+    // 6. Collection: whatsappSessions/{vendorId}
+    //    Document ID: Vendor ID (matches data.vendorId)
+    //    Fields:
+    //      - vendorId: string (required, immutable, == vendorId)
+    //      - ownerUid: string (required, immutable)
+    //      - restaurantId, connectionMode, qrChallengeToken, lastActivityAt (optional backend-managed)
+    //      - maskedWhatsappNumber: string|null (optional, immutable from client, <= 24 chars)
+    //      - status: string (required, in ['DISCONNECTED', 'QR_PENDING', 'SIMULATED_CONNECTED', 'CONNECTED'])
+    //      - consentAccepted: bool (required)
+    //      - consentTimestamp: timestamp|null (optional)
+    //      - updatedAt: timestamp (required)
+    //    Forbidden fields: password, otp, personalChats, chats, pin
+    //
+    // 7. Collection: kitchenSchedules/{taskId}
+    //    Read: Vendor owner, assigned kitchen staff for restaurantId, or Admin.
+    //    Write: Denied from clients (backend scheduling engine via Admin SDK only).
+    //
+    // 8. Collection: feedback/{feedbackId}
+    //    Document ID: Feedback ID (matches data.feedbackId)
+    //    Fields:
+    //      - feedbackId: string (required, immutable, == feedbackId)
+    //      - restaurantId: string (required, immutable, 1..100 chars)
+    //      - customerUid: string (required, immutable, 1..128 chars)
+    //      - orderId: string|null (optional, <= 100 chars)
+    //      - type: string (required, 'FEEDBACK' | 'COMPLAINT')
+    //      - rating: int (required, 1..5)
+    //      - comment: string (required, non-empty trimmed, <= 1000 chars)
+    //      - status: string (required, 'OPEN' | 'UNDER_REVIEW' | 'RESOLVED' | 'PUBLISHED' | 'HIDDEN')
+    //      - adminNote: string|null (optional, <= 500 chars; Admin-only)
+    //      - createdAt: timestamp (required, immutable)
+    //      - updatedAt: timestamp (optional)
+    //
+    // 9. Collection: notifications/{notificationId}
+    //    Read: Recipient user or Admin.
+    //    Update: Recipient may ONLY set read == true.
+    //    Create/Delete: Denied from clients (Spring Boot Admin SDK only).
+    //
+    // 10. Collection: auditLogs/{logId}
+    //     Read: Admin only. Write: Denied from clients (Spring Boot Admin SDK only).
+    //
+    // 11. Collection: platformConfig/{configId}
+    //     Read: 'public' doc readable by any authenticated user; all other docs Admin only.
+    //     Write: Admin only with strict schema validation.
+    //
+    // ===============================================================
+
+    // Default deny at root: reject every unspecified path and operation.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // User document lookup helpers with exists() guards to prevent null-doc evaluation failures.
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function userDocExists(uid) {
+      return exists(userDocPath(uid));
+    }
+
+    function getUserDoc(uid) {
+      return get(userDocPath(uid)).data;
+    }
+
+    function isActiveUserDoc() {
+      return isAuthenticated() &&
+        userDocExists(request.auth.uid) &&
+        'active' in getUserDoc(request.auth.uid) &&
+        getUserDoc(request.auth.uid).active == true;
+    }
+
+    // Active if user doc does not exist yet (custom-claim-only bootstrap) or active == true.
+    function isAccountActive() {
+      return isAuthenticated() &&
+        (!userDocExists(request.auth.uid) ||
+         ('active' in getUserDoc(request.auth.uid) &&
+          getUserDoc(request.auth.uid).active == true));
+    }
+
+    function hasAdminClaim() {
+      return isAuthenticated() &&
+        (('admin' in request.auth.token && request.auth.token.admin == true) ||
+         ('role' in request.auth.token && request.auth.token.role == 'ADMIN'));
+    }
+
+    function isAdmin() {
+      return isAccountActive() &&
+        (hasAdminClaim() ||
+         (isActiveUserDoc() &&
+          'role' in getUserDoc(request.auth.uid) &&
+          getUserDoc(request.auth.uid).role == 'ADMIN'));
+    }
+
+    function hasRole(expectedRole) {
+      return isAccountActive() &&
+        (('role' in request.auth.token && request.auth.token.role == expectedRole) ||
+         (isActiveUserDoc() &&
+          'role' in getUserDoc(request.auth.uid) &&
+          getUserDoc(request.auth.uid).role == expectedRole));
+    }
+
+    function isAssignedKitchenStaff(restaurantId) {
+      return restaurantId is string &&
+        hasRole('KITCHEN_STAFF') &&
+        ((isActiveUserDoc() &&
+          'assignedRestaurantId' in getUserDoc(request.auth.uid) &&
+          getUserDoc(request.auth.uid).assignedRestaurantId == restaurantId) ||
+         ((!userDocExists(request.auth.uid) ||
+           !('assignedRestaurantId' in getUserDoc(request.auth.uid))) &&
+          'assignedRestaurantId' in request.auth.token &&
+          request.auth.token.assignedRestaurantId == restaurantId));
+    }
+
+    function isValidDocId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches("^[A-Za-z0-9._:-]{1,128}$") &&
+        !id.matches(".*\\.\\..*");
+    }
+
+    // Parent / cross-collection reference helpers
+    function vendorDocPath(vendorId) {
+      return /databases/$(database)/documents/vendors/$(vendorId);
+    }
+
+    function vendorExists(vendorId) {
+      return isValidDocId(vendorId) && exists(vendorDocPath(vendorId));
+    }
+
+    function getVendor(vendorId) {
+      return get(vendorDocPath(vendorId)).data;
+    }
+
+    function restaurantDocPath(restaurantId) {
+      return /databases/$(database)/documents/restaurants/$(restaurantId);
+    }
+
+    function restaurantExists(restaurantId) {
+      return isValidDocId(restaurantId) && exists(restaurantDocPath(restaurantId));
+    }
+
+    function getRestaurant(restaurantId) {
+      return get(restaurantDocPath(restaurantId)).data;
+    }
+
+    function isRestaurantOwner(restaurantId) {
+      return isAccountActive() &&
+        restaurantExists(restaurantId) &&
+        getRestaurant(restaurantId).ownerUid == request.auth.uid;
+    }
+
+    // Schema & type validation helpers
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(data, field, minLen, maxLen) {
+      return field in data &&
+        data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string &&
+         data[field].size() >= minLen &&
+         data[field].size() <= maxLen);
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 500 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidOptionalUrl(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] == "" ||
+        isValidUrl(data[field]);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidPhone(phone) {
+      return phone is string &&
+        phone.size() >= 7 &&
+        phone.size() <= 20 &&
+        phone.matches("^[+0-9 ()-]{7,20}$");
+    }
+
+    function isPositive(data, field) {
+      return field in data && data[field] is number && data[field] > 0;
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidStringList(listVal, maxItems, maxTotalChars) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        !listVal.hasAny([""]) &&
+        (listVal.size() == 0 || listVal.join("|").size() <= maxTotalChars);
+    }
+
+    function isRecent(time) {
+      return time is timestamp &&
+        time > request.time - duration.value(5, 'm') &&
+        time <= request.time;
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] == null || data[field] is timestamp;
+    }
+
+    function isValidVendorStatusTransition(oldStatus, newStatus) {
+      return newStatus in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        (oldStatus == newStatus ||
+         (oldStatus == 'PENDING' && newStatus in ['APPROVED', 'REJECTED']) ||
+         (oldStatus == 'APPROVED' && newStatus == 'SUSPENDED') ||
+         (oldStatus == 'SUSPENDED' && newStatus in ['APPROVED', 'REJECTED']) ||
+         (oldStatus == 'REJECTED' && newStatus in ['PENDING', 'APPROVED']));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasRequiredFields(data, ['uid', 'fullName', 'email', 'phone', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, ['uid', 'fullName', 'email', 'phone', 'role', 'active', 'assignedRestaurantId', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidDocId(data.uid) &&
+        validStringLength(data, 'fullName', 1, 100) &&
+        data.fullName.trim().size() >= 1 &&
+        isValidEmail(data.email) &&
+        isValidPhone(data.phone) &&
+        data.role in ['CUSTOMER', 'OWNER', 'KITCHEN_STAFF', 'ADMIN'] &&
+        data.active is bool &&
+        (!('assignedRestaurantId' in data) || data.assignedRestaurantId == null ||
+         (isValidDocId(data.assignedRestaurantId) && data.assignedRestaurantId.size() <= 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUpiField(data) {
+      return !('upiId' in data) ||
+        data.upiId == null ||
+        data.upiId == "" ||
+        (data.upiId is string &&
+         data.upiId.size() <= 100 &&
+         data.upiId.matches("^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$"));
+    }
+
+    function isValidMaskedBankAccount(data) {
+      return !('maskedBankAccount' in data) ||
+        data.maskedBankAccount == null ||
+        data.maskedBankAccount == "" ||
+        (data.maskedBankAccount is string &&
+         data.maskedBankAccount.size() <= 32 &&
+         data.maskedBankAccount.matches("^([Xx*]{4,16}[ -]?)+[0-9]{2,6}$"));
+    }
+
+    function isValidIfscCode(data) {
+      return !('ifscCode' in data) ||
+        data.ifscCode == null ||
+        data.ifscCode == "" ||
+        (data.ifscCode is string &&
+         data.ifscCode.matches("^[A-Za-z]{4}0[A-Za-z0-9]{6}$"));
+    }
+
+    function isValidVendor(data, vendorId) {
+      return hasRequiredFields(data, ['vendorId', 'ownerUid', 'businessName', 'phone', 'status', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, ['vendorId', 'ownerUid', 'businessName', 'phone', 'upiId', 'maskedBankAccount', 'ifscCode', 'status', 'rejectionReason', 'createdAt', 'updatedAt']) &&
+        !data.keys().hasAny(['upiPin', 'cvv', 'password', 'pin', 'bankPassword', 'cardNumber']) &&
+        data.vendorId is string && data.vendorId == vendorId && isValidDocId(data.vendorId) && data.vendorId.size() <= 100 &&
+        isValidDocId(data.ownerUid) &&
+        validStringLength(data, 'businessName', 2, 120) &&
+        data.businessName.trim().size() >= 2 &&
+        isValidPhone(data.phone) &&
+        isValidUpiField(data) &&
+        isValidMaskedBankAccount(data) &&
+        isValidIfscCode(data) &&
+        data.status in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        isValidOptionalString(data, 'rejectionReason', 0, 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRestaurant(data, restaurantId) {
+      return hasRequiredFields(data, ['restaurantId', 'vendorId', 'ownerUid', 'name', 'address', 'phone', 'status', 'tables']) &&
+        hasOnlyAllowedFields(data, [
+          'restaurantId', 'vendorId', 'ownerUid', 'name', 'address', 'phone',
+          'description', 'operatingHours', 'logoUrl', 'status',
+          'generalQrCode', 'universalTableQrCode', 'tables',
+          'vendorType', 'cuisines', 'rejectionReason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.restaurantId is string && data.restaurantId == restaurantId && isValidDocId(data.restaurantId) && data.restaurantId.size() <= 100 &&
+        isValidDocId(data.vendorId) && data.vendorId.size() <= 100 &&
+        isValidDocId(data.ownerUid) &&
+        validStringLength(data, 'name', 2, 120) &&
+        data.name.trim().size() >= 2 &&
+        validStringLength(data, 'address', 5, 300) &&
+        isValidPhone(data.phone) &&
+        isValidOptionalString(data, 'description', 0, 1000) &&
+        isValidOptionalString(data, 'operatingHours', 0, 100) &&
+        isValidOptionalUrl(data, 'logoUrl') &&
+        data.status in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        isValidOptionalString(data, 'generalQrCode', 0, 300) &&
+        isValidOptionalString(data, 'universalTableQrCode', 0, 300) &&
+        isValidStringList(data.tables, 50, 500) &&
+        isValidOptionalString(data, 'vendorType', 0, 80) &&
+        isValidOptionalString(data, 'cuisines', 0, 200) &&
+        isValidOptionalString(data, 'rejectionReason', 0, 500) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidMenuItem(data, restaurantId, itemId) {
+      return hasRequiredFields(data, ['restaurantId', 'category', 'name', 'priceInr', 'prepMinutes', 'veg', 'available']) &&
+        hasOnlyAllowedFields(data, [
+          'itemId', 'restaurantId', 'vendorId', 'category', 'name', 'description',
+          'priceInr', 'prepMinutes', 'veg', 'available', 'todaySpecial',
+          'imageUrl', 'mediaLabel', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('itemId' in data) || (data.itemId is string && data.itemId == itemId && isValidDocId(data.itemId) && data.itemId.size() <= 100)) &&
+        data.restaurantId is string && data.restaurantId == restaurantId && isValidDocId(data.restaurantId) && data.restaurantId.size() <= 100 &&
+        isValidOptionalString(data, 'vendorId', 1, 100) &&
+        validStringLength(data, 'category', 1, 60) &&
+        validStringLength(data, 'name', 1, 120) &&
+        data.name.trim().size() >= 1 &&
+        isValidOptionalString(data, 'description', 0, 500) &&
+        isPositive(data, 'priceInr') && data.priceInr <= 100000 &&
+        data.prepMinutes is int && data.prepMinutes >= 1 && data.prepMinutes <= 480 &&
+        data.veg is bool &&
+        data.available is bool &&
+        (!('todaySpecial' in data) || data.todaySpecial is bool) &&
+        isValidOptionalUrl(data, 'imageUrl') &&
+        isValidOptionalString(data, 'mediaLabel', 0, 80) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidOrder(data, orderId) {
+      return hasRequiredFields(data, [
+          'orderId', 'orderNumber', 'restaurantId', 'vendorId', 'vendorOwnerUid', 'customerUid',
+          'mode', 'serviceType', 'paymentStatus', 'orderStatus',
+          'subtotalInr', 'taxInr', 'totalInr', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'orderId', 'orderNumber', 'restaurantId', 'vendorId', 'vendorOwnerUid', 'customerUid',
+          'customerName', 'mode', 'serviceType', 'tableNumber', 'servingTime', 'prepStartTime',
+          'paymentStatus', 'orderStatus', 'subtotalInr', 'taxInr', 'totalInr',
+          'kitchenNote', 'transactionRef', 'lines', 'createdAt', 'updatedAt'
+        ]) &&
+        data.orderId is string && data.orderId == orderId && data.orderId.size() <= 100 &&
+        validStringLength(data, 'orderNumber', 1, 40) &&
+        validStringLength(data, 'restaurantId', 1, 100) &&
+        validStringLength(data, 'vendorId', 1, 100) &&
+        validStringLength(data, 'vendorOwnerUid', 1, 128) &&
+        validStringLength(data, 'customerUid', 1, 128) &&
+        isValidOptionalString(data, 'customerName', 0, 120) &&
+        data.mode in ['EN_ROUTE_PREORDER', 'TABLE_QR_DINE_IN', 'WHATSAPP_BOT', 'IN_APP_CHATBOT'] &&
+        data.serviceType in ['PICKUP', 'TABLE_SERVICE'] &&
+        (!('tableNumber' in data) || data.tableNumber == null ||
+         (data.tableNumber is string && data.tableNumber.matches("^[A-Za-z0-9 -]{1,20}$"))) &&
+        (!('servingTime' in data) || data.servingTime == null ||
+         data.servingTime is timestamp ||
+         (data.servingTime is string && data.servingTime.size() <= 40)) &&
+        (!('prepStartTime' in data) || data.prepStartTime == null ||
+         data.prepStartTime is timestamp ||
+         (data.prepStartTime is string && data.prepStartTime.size() <= 40)) &&
+        data.paymentStatus in ['INITIATED', 'VERIFIED_DEMO', 'PAID', 'REFUNDED', 'UNPAID_PAY_ON_ARRIVAL', 'FAILED'] &&
+        data.orderStatus in ['PENDING_PAYMENT', 'PLACED', 'SCHEDULED', 'PREPARING', 'READY', 'SERVED', 'CANCELLED'] &&
+        data.subtotalInr is number && data.subtotalInr >= 0 && data.subtotalInr <= 1000000 &&
+        data.taxInr is number && data.taxInr >= 0 && data.taxInr <= 280000 &&
+        data.totalInr is number && data.totalInr >= 0 && data.totalInr <= 1280000 &&
+        isValidOptionalString(data, 'kitchenNote', 0, 300) &&
+        isValidOptionalString(data, 'transactionRef', 0, 100) &&
+        (!('lines' in data) || (data.lines is list && data.lines.size() <= 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWhatsAppSession(data, vendorId) {
+      return hasRequiredFields(data, ['vendorId', 'ownerUid', 'status', 'consentAccepted', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, [
+          'vendorId', 'ownerUid', 'restaurantId', 'maskedWhatsappNumber',
+          'connectionMode', 'status', 'consentAccepted', 'consentTimestamp',
+          'qrChallengeToken', 'lastActivityAt', 'updatedAt'
+        ]) &&
+        !data.keys().hasAny(['password', 'otp', 'personalChats', 'chats', 'pin']) &&
+        data.vendorId is string && data.vendorId == vendorId && isValidDocId(data.vendorId) && data.vendorId.size() <= 100 &&
+        isValidDocId(data.ownerUid) &&
+        isValidOptionalString(data, 'restaurantId', 1, 100) &&
+        isValidOptionalString(data, 'maskedWhatsappNumber', 0, 24) &&
+        isValidOptionalString(data, 'connectionMode', 1, 40) &&
+        data.status in ['DISCONNECTED', 'QR_PENDING', 'SIMULATED_CONNECTED', 'CONNECTED'] &&
+        data.consentAccepted is bool &&
+        isValidOptionalTimestamp(data, 'consentTimestamp') &&
+        isValidOptionalString(data, 'qrChallengeToken', 0, 256) &&
+        isValidOptionalTimestamp(data, 'lastActivityAt') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFeedback(data, feedbackId) {
+      return hasRequiredFields(data, ['feedbackId', 'restaurantId', 'customerUid', 'type', 'rating', 'comment', 'status', 'createdAt']) &&
+        hasOnlyAllowedFields(data, [
+          'feedbackId', 'restaurantId', 'customerUid', 'orderId', 'type',
+          'rating', 'comment', 'status', 'adminNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.feedbackId is string && data.feedbackId == feedbackId && isValidDocId(data.feedbackId) && data.feedbackId.size() <= 100 &&
+        isValidDocId(data.restaurantId) && data.restaurantId.size() <= 100 &&
+        isValidDocId(data.customerUid) &&
+        (!('orderId' in data) || data.orderId == null || (isValidDocId(data.orderId) && data.orderId.size() <= 100)) &&
+        data.type in ['FEEDBACK', 'COMPLAINT'] &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.comment is string && data.comment.trim().size() >= 1 && data.comment.size() <= 1000 &&
+        data.status in ['OPEN', 'UNDER_REVIEW', 'RESOLVED', 'PUBLISHED', 'HIDDEN'] &&
+        isValidOptionalString(data, 'adminNote', 0, 500) &&
+        data.createdAt is timestamp &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidNotification(data) {
+      return hasRequiredFields(data, ['recipientUid', 'read']) &&
+        hasOnlyAllowedFields(data, [
+          'notificationId', 'recipientUid', 'restaurantId', 'orderId',
+          'title', 'message', 'body', 'type', 'read', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidOptionalString(data, 'notificationId', 1, 100) &&
+        validStringLength(data, 'recipientUid', 1, 128) &&
+        isValidOptionalString(data, 'restaurantId', 1, 100) &&
+        isValidOptionalString(data, 'orderId', 1, 100) &&
+        isValidOptionalString(data, 'title', 1, 150) &&
+        isValidOptionalString(data, 'message', 1, 1000) &&
+        isValidOptionalString(data, 'body', 1, 1000) &&
+        isValidOptionalString(data, 'type', 1, 50) &&
+        data.read is bool &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidPlatformConfig(data, configId) {
+      return hasOnlyAllowedFields(data, [
+          'configId', 'platformName', 'currency', 'gstPercent', 'demoMode',
+          'maxPreorderAdvanceMinutes', 'minPreorderLeadMinutes', 'supportEmail',
+          'supportPhone', 'supportName', 'maintenanceMode', 'announcementBanner',
+          'whatsappBridgeEnabled', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('configId' in data) || (data.configId is string && data.configId == configId && isValidDocId(data.configId) && data.configId.size() <= 100)) &&
+        isValidOptionalString(data, 'platformName', 1, 60) &&
+        isValidOptionalString(data, 'currency', 1, 10) &&
+        (!('gstPercent' in data) || (data.gstPercent is number && data.gstPercent >= 0 && data.gstPercent <= 28)) &&
+        (!('demoMode' in data) || data.demoMode is bool) &&
+        (!('maxPreorderAdvanceMinutes' in data) || (data.maxPreorderAdvanceMinutes is int && data.maxPreorderAdvanceMinutes >= 10 && data.maxPreorderAdvanceMinutes <= 10080)) &&
+        (!('minPreorderLeadMinutes' in data) || (data.minPreorderLeadMinutes is int && data.minPreorderLeadMinutes >= 0 && data.minPreorderLeadMinutes <= 1440)) &&
+        (!('supportEmail' in data) || data.supportEmail == null || isValidEmail(data.supportEmail)) &&
+        (!('supportPhone' in data) || data.supportPhone == null || isValidPhone(data.supportPhone)) &&
+        isValidOptionalString(data, 'supportName', 1, 100) &&
+        (!('maintenanceMode' in data) || data.maintenanceMode is bool) &&
+        isValidOptionalString(data, 'announcementBanner', 0, 300) &&
+        (!('whatsappBridgeEnabled' in data) || data.whatsappBridgeEnabled is bool) &&
+        isValidOptionalString(data, 'updatedByUid', 1, 128) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Users: Strict PII protection & exclusive single-role RBAC
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      // Self-registration: ONLY CUSTOMER or OWNER, active == true, no assignedRestaurantId.
+      // Admins may provision non-ADMIN profiles (e.g. KITCHEN_STAFF), never ADMIN via client rules.
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, userId) &&
+        isRecent(request.resource.data.createdAt) &&
+        isRecent(request.resource.data.updatedAt) &&
+        ((isOwner(userId) &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.role in ['CUSTOMER', 'OWNER'] &&
+          request.resource.data.active == true &&
+          (!('assignedRestaurantId' in request.resource.data) || request.resource.data.assignedRestaurantId == null)) ||
+         (isAdmin() &&
+          request.resource.data.role in ['CUSTOMER', 'OWNER', 'KITCHEN_STAFF'] &&
+          (!('assignedRestaurantId' in request.resource.data) ||
+           request.resource.data.assignedRestaurantId == null ||
+           request.resource.data.role == 'KITCHEN_STAFF')));
+
+      // Active users may update ONLY safe profile fields (fullName, phone, updatedAt).
+      // Admins may update ONLY active, assignedRestaurantId, and updatedAt.
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, userId) &&
+        areImmutableFieldsUnchanged(['uid', 'email', 'role', 'createdAt']) &&
+        isRecent(request.resource.data.updatedAt) &&
+        ((isOwner(userId) &&
+          resource.data.active == true &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt'])) ||
+         (isAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'assignedRestaurantId', 'updatedAt']) &&
+          (!('assignedRestaurantId' in request.resource.data) ||
+           request.resource.data.assignedRestaurantId == null ||
+           resource.data.role == 'KITCHEN_STAFF')));
+
+      allow delete: if false;
+    }
+
+    // 2. Vendors: Financial/payout onboarding records (strict owner & Admin isolation)
+    match /vendors/{vendorId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if hasRole('OWNER') &&
+        isValidVendor(request.resource.data, vendorId) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.status == 'PENDING' &&
+        (!('rejectionReason' in request.resource.data) || request.resource.data.rejectionReason == null) &&
+        isRecent(request.resource.data.createdAt) &&
+        isRecent(request.resource.data.updatedAt);
+
+      allow update: if isValidVendor(request.resource.data, vendorId) &&
+        areImmutableFieldsUnchanged(['vendorId', 'ownerUid', 'createdAt']) &&
+        isRecent(request.resource.data.updatedAt) &&
+        ((hasRole('OWNER') &&
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'businessName', 'phone', 'upiId', 'maskedBankAccount', 'ifscCode', 'updatedAt'
+          ])) ||
+         (isAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'rejectionReason', 'updatedAt']) &&
+          isValidVendorStatusTransition(resource.data.status, request.resource.data.status)));
+
+      allow delete: if false;
+    }
+
+    // 3. Restaurants & Menu Items
+    match /restaurants/{restaurantId} {
+      // Publicly readable only when APPROVED; otherwise owner, assigned kitchen staff, or Admin.
+      allow read: if resource.data.status == 'APPROVED' ||
+        isAdmin() ||
+        (isAccountActive() &&
+         (resource.data.ownerUid == request.auth.uid ||
+          isAssignedKitchenStaff(restaurantId)));
+
+      // Owner must own the linked vendor document and start in PENDING status.
+      allow create: if hasRole('OWNER') &&
+        isValidRestaurant(request.resource.data, restaurantId) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.status == 'PENDING' &&
+        (!('rejectionReason' in request.resource.data) || request.resource.data.rejectionReason == null) &&
+        vendorExists(request.resource.data.vendorId) &&
+        getVendor(request.resource.data.vendorId).ownerUid == request.auth.uid &&
+        getVendor(request.resource.data.vendorId).status in ['PENDING', 'APPROVED'] &&
+        (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+      allow update: if isValidRestaurant(request.resource.data, restaurantId) &&
+        areImmutableFieldsUnchanged(['restaurantId', 'vendorId', 'ownerUid', 'createdAt']) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt)) &&
+        ((hasRole('OWNER') &&
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'address', 'phone', 'description', 'operatingHours',
+            'logoUrl', 'generalQrCode', 'universalTableQrCode', 'tables',
+            'vendorType', 'cuisines', 'updatedAt'
+          ])) ||
+         (isAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'rejectionReason', 'updatedAt']) &&
+          isValidVendorStatusTransition(resource.data.status, request.resource.data.status)));
+
+      allow delete: if false;
+
+      // Subcollection: Menu items scoped strictly to existing parent restaurant
+      match /menuItems/{itemId} {
+        allow read: if restaurantExists(restaurantId) &&
+          (getRestaurant(restaurantId).status == 'APPROVED' ||
+           isAdmin() ||
+           isRestaurantOwner(restaurantId) ||
+           isAssignedKitchenStaff(restaurantId));
+
+        allow create: if restaurantExists(restaurantId) &&
+          (isAdmin() || (hasRole('OWNER') && isRestaurantOwner(restaurantId))) &&
+          isValidMenuItem(request.resource.data, restaurantId, itemId) &&
+          (!('vendorId' in request.resource.data) ||
+           request.resource.data.vendorId == null ||
+           request.resource.data.vendorId == getRestaurant(restaurantId).vendorId) &&
+          (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+          (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+        allow update: if restaurantExists(restaurantId) &&
+          (isAdmin() || (hasRole('OWNER') && isRestaurantOwner(restaurantId))) &&
+          isValidMenuItem(request.resource.data, restaurantId, itemId) &&
+          areImmutableFieldsUnchanged(['itemId', 'restaurantId', 'vendorId', 'createdAt']) &&
+          (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+        allow delete: if restaurantExists(restaurantId) &&
+          (isAdmin() || (hasRole('OWNER') && isRestaurantOwner(restaurantId)));
+      }
+    }
+
+    // 4. Orders: Backend-created/deleted for server-side pricing & payment integrity.
+    //    Owning customer may link tableNumber once on a prepaid order when previously null.
+    match /orders/{orderId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() &&
+         (resource.data.customerUid == request.auth.uid ||
+          resource.data.vendorOwnerUid == request.auth.uid ||
+          isAssignedKitchenStaff(resource.data.restaurantId)));
+
+      allow create: if false;
+
+      allow update: if isAccountActive() &&
+        resource.data.customerUid == request.auth.uid &&
+        resource.data.paymentStatus in ['VERIFIED_DEMO', 'PAID'] &&
+        resource.data.orderStatus in ['PLACED', 'SCHEDULED', 'PREPARING', 'READY'] &&
+        (!('tableNumber' in resource.data) || resource.data.tableNumber == null) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tableNumber', 'serviceType', 'updatedAt']) &&
+        request.resource.data.tableNumber is string &&
+        request.resource.data.tableNumber.matches("^[A-Za-z0-9 -]{1,20}$") &&
+        (request.resource.data.serviceType == resource.data.serviceType ||
+         request.resource.data.serviceType == 'TABLE_SERVICE') &&
+        isRecent(request.resource.data.updatedAt) &&
+        isValidOrder(request.resource.data, orderId);
+
+      allow delete: if false;
+    }
+
+    // 5. Payments: Strictly read-only to authorized parties; backend Admin SDK writes only.
+    match /payments/{paymentId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() &&
+         (resource.data.customerUid == request.auth.uid ||
+          resource.data.vendorOwnerUid == request.auth.uid));
+
+      allow create, update, delete: if false;
+    }
+
+    // 6. WhatsApp Sessions: Owner/Admin can read or disconnect/update consent;
+    //    session creation and token updates handled strictly by backend Admin SDK.
+    match /whatsappSessions/{vendorId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if false;
+
+      allow update: if isValidWhatsAppSession(request.resource.data, vendorId) &&
+        areImmutableFieldsUnchanged([
+          'vendorId', 'ownerUid', 'restaurantId', 'maskedWhatsappNumber',
+          'connectionMode', 'qrChallengeToken', 'lastActivityAt'
+        ]) &&
+        isRecent(request.resource.data.updatedAt) &&
+        (request.resource.data.status == resource.data.status ||
+         request.resource.data.status == 'DISCONNECTED') &&
+        ((hasRole('OWNER') &&
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'consentAccepted', 'consentTimestamp', 'updatedAt'
+          ]) &&
+          (!('consentTimestamp' in request.resource.data.diff(resource.data).affectedKeys()) ||
+           request.resource.data.consentTimestamp == null ||
+           isRecent(request.resource.data.consentTimestamp))) ||
+         (isAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          request.resource.data.status == 'DISCONNECTED'));
+
+      allow delete: if false;
+    }
+
+    // 7. Kitchen Schedules: Read-only to owner, assigned kitchen staff, or Admin.
+    match /kitchenSchedules/{taskId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() &&
+         (resource.data.vendorOwnerUid == request.auth.uid ||
+          isAssignedKitchenStaff(resource.data.restaurantId)));
+
+      allow create, update, delete: if false;
+    }
+
+    // 8. Feedback & Complaints:
+    //    FEEDBACK is public; COMPLAINT is restricted to submitting customer, owner, or Admin.
+    match /feedback/{feedbackId} {
+      allow read: if resource.data.type == 'FEEDBACK' ||
+        (resource.data.type == 'COMPLAINT' &&
+         (isAdmin() ||
+          (isAccountActive() &&
+           (resource.data.customerUid == request.auth.uid ||
+            isRestaurantOwner(resource.data.restaurantId)))));
+
+      allow create: if isAccountActive() &&
+        isValidFeedback(request.resource.data, feedbackId) &&
+        request.resource.data.customerUid == request.auth.uid &&
+        restaurantExists(request.resource.data.restaurantId) &&
+        getRestaurant(request.resource.data.restaurantId).status == 'APPROVED' &&
+        (!('orderId' in request.resource.data) ||
+         request.resource.data.orderId == null ||
+         !exists(/databases/$(database)/documents/orders/$(request.resource.data.orderId)) ||
+         (get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.customerUid == request.auth.uid &&
+          get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.restaurantId == request.resource.data.restaurantId)) &&
+        ((request.resource.data.type == 'COMPLAINT' && request.resource.data.status == 'OPEN') ||
+         (request.resource.data.type == 'FEEDBACK' && request.resource.data.status in ['OPEN', 'PUBLISHED'])) &&
+        (!('adminNote' in request.resource.data) || request.resource.data.adminNote == null) &&
+        isRecent(request.resource.data.createdAt) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+      allow update: if isAdmin() &&
+        isValidFeedback(request.resource.data, feedbackId) &&
+        areImmutableFieldsUnchanged(['feedbackId', 'restaurantId', 'customerUid', 'orderId', 'type', 'createdAt']) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+      allow delete: if isAdmin();
+    }
+
+    // 9. Notifications: Recipient may only mark as read (read == true).
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() ||
+        (isAccountActive() && resource.data.recipientUid == request.auth.uid);
+
+      allow create: if false;
+
+      allow update: if isAccountActive() &&
+        resource.data.recipientUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+        request.resource.data.read == true &&
+        isValidNotification(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // 10. Audit Logs: Admin read-only; backend Admin SDK writes only.
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 11. Platform Config: 'public' doc readable by authenticated users; all other docs Admin only.
+    match /platformConfig/{configId} {
+      allow read: if isAdmin() || (isAuthenticated() && configId == 'public');
+
+      allow create: if isAdmin() &&
+        isValidPlatformConfig(request.resource.data, configId) &&
+        (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+      allow update: if isAdmin() &&
+        isValidPlatformConfig(request.resource.data, configId) &&
+        areImmutableFieldsUnchanged(['configId', 'createdAt']) &&
+        (!('updatedAt' in request.resource.data) || isRecent(request.resource.data.updatedAt));
+
+      allow delete: if isAdmin() && configId != 'public';
+    }
+  }
+}

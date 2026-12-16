@@ -1,0 +1,41 @@
+# Gradle & Java Build Outputs
+.gradle/
+build/
+*/build/
+out/
+bin/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.war
+*.ear
+
+# IDE & Editor Files
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Local Runtime Data, Embedded DB & Native JavaFX Cache
+data/
+*.mv.db
+*.trace.db
+*.dll
+*.lock
+
+# Secrets & Credentials (NEVER commit real keys)
+.env
+.env.*
+secrets/
+firebase/serviceAccountKey.json
+*firebase-adminsdk*.json
+*.p12
+*.jks
+*.pem
+*.key
+
+# Logs
+*.log
+hs_err_pid*

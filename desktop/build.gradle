@@ -1,0 +1,39 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def fxClassifier = osName.contains('win') ? 'win' : (osName.contains('mac') ? (System.getProperty('os.arch').contains('aarch64') ? 'mac-aarch64' : 'mac') : 'linux')
+def fxVersion = '21.0.5'
+
+dependencies {
+    implementation platform('org.springframework.boot:spring-boot-dependencies:3.3.5')
+
+    implementation "org.openjfx:javafx-base:${fxVersion}:${fxClassifier}"
+    implementation "org.openjfx:javafx-graphics:${fxVersion}:${fxClassifier}"
+    implementation "org.openjfx:javafx-controls:${fxVersion}:${fxClassifier}"
+
+    implementation 'com.fasterxml.jackson.core:jackson-databind'
+    implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
+    implementation 'ch.qos.logback:logback-classic'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+application {
+    mainClass = 'com.foodspot.desktop.FoodSpotDesktopLauncher'
+    applicationDefaultJvmArgs = ['-Djavafx.cachedir=data/javafx-cache']
+}
+
+tasks.named('startScripts', CreateStartScripts) {
+    doLast {
+        windowsScript.text = windowsScript.readLines().collect {
+            it.startsWith('set CLASSPATH=') ? 'set CLASSPATH=%APP_HOME%\\lib\\*' : it
+        }.join('\r\n') + '\r\n'
+        unixScript.text = unixScript.readLines().collect {
+            it.startsWith('CLASSPATH=') ? 'CLASSPATH="$APP_HOME/lib/*"' : it
+        }.join('\n') + '\n'
+    }
+}
