@@ -69,6 +69,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/payments/initiate", "/api/payments/verify-demo").permitAll()
                         .requestMatchers("/api/chatbot/**").permitAll()
                         .requestMatchers("/api/whatsapp/simulate/**").permitAll()
+                        .requestMatchers("/api/orders/preorder", "/api/orders/my", "/api/orders/claimable").hasRole("CUSTOMER")
                         .requestMatchers("/api/owner/**").hasAnyRole("OWNER", "ADMIN")
                         .requestMatchers("/api/kitchen/**").hasAnyRole("KITCHEN_STAFF", "OWNER", "ADMIN")
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")

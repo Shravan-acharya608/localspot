@@ -63,6 +63,16 @@ class FoodSpotBackendTests {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(registerBody))
                 .andExpect(status().isConflict());
+
+        // Owners, Kitchen Staff, and Admins cannot access Customer-only ordering routes
+        String ownerToken = loginAndGetToken("ramesh@foodspot.demo", "Demo@123");
+        String kitchenToken = loginAndGetToken("kitchen@foodspot.demo", "Demo@123");
+        mockMvc.perform(get("/api/orders/my")
+                        .header("Authorization", "Bearer " + ownerToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/orders/my")
+                        .header("Authorization", "Bearer " + kitchenToken))
+                .andExpect(status().isForbidden());
     }
 
     @Test

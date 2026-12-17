@@ -1,9 +1,12 @@
 package com.foodspot.orders;
 
+import com.foodspot.common.ApiException;
 import com.foodspot.common.ApiResponse;
 import com.foodspot.orders.OrderDtos.*;
 import com.foodspot.security.UserPrincipal;
+import com.foodspot.users.Role;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
@@ -19,10 +22,18 @@ public class OrderController {
         this.orderService = orderService;
     }
 
+    private void assertCustomerOnly(UserPrincipal actor, String action) {
+        if (actor == null || actor.getRole() != Role.CUSTOMER) {
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "One account = one role: only Customer accounts can " + action + ".");
+        }
+    }
+
     @PostMapping("/api/orders/preorder")
     public ApiResponse<OrderDto> placePreOrder(
             @AuthenticationPrincipal UserPrincipal actor,
             @Valid @RequestBody PlaceOrderRequest request) {
+        assertCustomerOnly(actor, "place advance orders");
         OrderDto dto = orderService.placeOrder(
                 request, OrderMode.EN_ROUTE_PREORDER, actor.getUid(), actor.getFullName(), false);
         return ApiResponse.ok("Pre-order created", dto);
@@ -32,6 +43,10 @@ public class OrderController {
     public ApiResponse<OrderDto> placeTableQrOrder(
             @AuthenticationPrincipal UserPrincipal actor,
             @Valid @RequestBody PlaceOrderRequest request) {
+        if (actor != null && actor.getRole() != Role.CUSTOMER) {
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "One account = one role: Owner, Kitchen Staff, and Admin accounts cannot place personal Table QR orders while signed in. Sign out for guest ordering or use a Customer account.");
+        }
         String uid = actor != null ? actor.getUid() : "guest_" + UUID.randomUUID().toString().substring(0, 6);
         String name = actor != null ? actor.getFullName()
                 : (request.guestName() != null && !request.guestName().isBlank()
@@ -43,6 +58,7 @@ public class OrderController {
 
     @GetMapping("/api/orders/my")
     public ApiResponse<List<OrderDto>> myOrders(@AuthenticationPrincipal UserPrincipal actor) {
+        assertCustomerOnly(actor, "view personal customer orders");
         return ApiResponse.ok("Customer orders", orderService.getCustomerOrders(actor.getUid()));
     }
 
@@ -50,6 +66,7 @@ public class OrderController {
     public ApiResponse<List<OrderDto>> claimableOrders(
             @RequestParam Long restaurantId,
             @AuthenticationPrincipal UserPrincipal actor) {
+        assertCustomerOnly(actor, "claim customer pre-orders");
         return ApiResponse.ok("Claimable advance orders",
                 orderService.getClaimableAdvanceOrders(actor.getUid(), restaurantId));
     }
