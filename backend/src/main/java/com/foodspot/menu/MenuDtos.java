@@ -35,7 +35,7 @@ public final class MenuDtos {
             @NotBlank(message = "Dish name is required") @Size(min = 2, max = 100) String name,
             String description,
             @Positive(message = "Price must be greater than zero") double priceInr,
-            @Min(value = 1, message = "Cooking duration must be at least 1 minute")
+            @Min(value = 0, message = "Cooking duration cannot be negative")
             @Max(value = 180, message = "Cooking duration must be at most 180 minutes") int prepMinutes,
             boolean veg,
             boolean available,

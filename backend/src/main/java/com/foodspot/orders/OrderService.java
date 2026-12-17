@@ -71,7 +71,7 @@ public class OrderService {
         List<MenuItem> resolvedItems = new ArrayList<>();
         Map<Long, Integer> qtyMap = new LinkedHashMap<>();
         double subtotal = 0.0;
-        int maxPrep = 5;
+        int maxPrep = 0;
 
         for (OrderItemRequest itemReq : req.items()) {
             MenuItem item = menuItemRepository.findById(itemReq.menuItemId())
